@@ -114,31 +114,46 @@
 
   // 2. Lire le GPX (c'est du XML) et en extraire les points
   function parseGPX(text) {
+    // Retire le BOM et les espaces avant "<?xml" (cause fréquente de "XML invalide")
+    text = text.replace(/^[\uFEFF\s]+/, '');
     const xml = new DOMParser().parseFromString(text, 'application/xml');
-    if (xml.querySelector('parsererror')) throw new Error('Fichier XML invalide.');
+    const perr = xml.getElementsByTagName('parsererror')[0];
+    if (perr) {
+      const detail = perr.textContent.split('\n')[0].slice(0, 160);
+      throw new Error('Fichier XML illisible : ' + detail);
+    }
+
+    // Recherche indépendante des espaces de noms (gpx:trkpt, ns3:ele, etc.)
+    const all = (root, tag) => [...root.getElementsByTagNameNS('*', tag)];
+    const first = (root, tag) => all(root, tag)[0];
 
     const toPoint = el => ({
       lat: parseFloat(el.getAttribute('lat')),
       lon: parseFloat(el.getAttribute('lon')),
-      ele: parseFloat(el.querySelector('ele')?.textContent)
+      ele: parseFloat(first(el, 'ele')?.textContent)
     });
+    const valid = p => isFinite(p.lat) && isFinite(p.lon);
 
-    // Segments de trace (<trkseg>), sinon routes (<rte>)
-    let segments = [...xml.querySelectorAll('trkseg')]
-      .map(seg => [...seg.querySelectorAll('trkpt')].map(toPoint));
-    if (!segments.some(s => s.length)) {
-      segments = [[...xml.querySelectorAll('rtept')].map(toPoint)];
+    // Segments de trace, sinon routes, sinon rien
+    let segments = all(xml, 'trkseg').map(seg => all(seg, 'trkpt').map(toPoint).filter(valid));
+    if (!segments.some(s => s.length > 1)) {
+      segments = all(xml, 'rte').map(r => all(r, 'rtept').map(toPoint).filter(valid));
     }
     segments = segments.filter(s => s.length > 1);
-    if (!segments.length) throw new Error('Aucune trace trouvée dans ce fichier.');
 
-    const waypoints = [...xml.querySelectorAll('wpt')].map(el => ({
+    const waypoints = all(xml, 'wpt').map(el => ({
       ...toPoint(el),
-      name: el.querySelector('name')?.textContent || 'Point'
-    }));
+      name: first(el, 'name')?.textContent || 'Point'
+    })).filter(valid);
 
-    const name = xml.querySelector('trk > name, rte > name, metadata > name')?.textContent || 'Trace sans nom';
-    return { name, segments, waypoints };
+    if (!segments.length && !waypoints.length) {
+      throw new Error('Le fichier est lisible mais ne contient ni trace, ni itinéraire, ni point.');
+    }
+
+    const nameEl = first(xml, 'trk') ? first(first(xml, 'trk'), 'name')
+                 : first(xml, 'rte') ? first(first(xml, 'rte'), 'name')
+                 : first(xml, 'metadata') ? first(first(xml, 'metadata'), 'name') : null;
+    return { name: nameEl?.textContent || 'Trace sans nom', segments, waypoints };
   }
 
   // 3. Calculs : distance (formule de Haversine) et dénivelé
@@ -177,14 +192,16 @@
       }).addTo(layer);
     });
 
-    // Marqueurs départ / arrivée
-    const first = gpx.segments[0][0];
-    const lastSeg = gpx.segments[gpx.segments.length - 1];
-    const last = lastSeg[lastSeg.length - 1];
-    L.circleMarker([first.lat, first.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#2e9e5b', fillOpacity: 1 })
-      .bindTooltip('Départ').addTo(layer);
-    L.circleMarker([last.lat, last.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#c0392b', fillOpacity: 1 })
-      .bindTooltip('Arrivée').addTo(layer);
+    // Marqueurs départ / arrivée (seulement s'il y a une trace)
+    if (gpx.segments.length) {
+      const first = gpx.segments[0][0];
+      const lastSeg = gpx.segments[gpx.segments.length - 1];
+      const last = lastSeg[lastSeg.length - 1];
+      L.circleMarker([first.lat, first.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#2e9e5b', fillOpacity: 1 })
+        .bindTooltip('Départ').addTo(layer);
+      L.circleMarker([last.lat, last.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#c0392b', fillOpacity: 1 })
+        .bindTooltip('Arrivée').addTo(layer);
+    }
 
     gpx.waypoints.forEach(w => L.marker([w.lat, w.lon]).bindPopup(w.name).addTo(layer));
 
@@ -202,14 +219,23 @@
 
   // 5. Gérer le choix du fichier (clic ou glisser-déposer)
   const err = document.getElementById('error');
+  function decodeBytes(buf) {
+    // Lit l'encodage déclaré dans l'en-tête XML (UTF-8 par défaut, sinon ISO-8859-1, etc.)
+    const head = new TextDecoder('latin1').decode(buf.slice(0, 200));
+    const m = head.match(/encoding=["']([\w-]+)["']/i);
+    const label = m ? m[1] : 'utf-8';
+    try { return new TextDecoder(label).decode(buf); }
+    catch { return new TextDecoder('utf-8').decode(buf); }
+  }
+
   function handleFile(file) {
     err.style.display = 'none';
     const reader = new FileReader();
     reader.onload = () => {
-      try { show(parseGPX(reader.result)); }
+      try { show(parseGPX(decodeBytes(reader.result))); }
       catch (e) { err.textContent = e.message; err.style.display = 'block'; }
     };
-    reader.readAsText(file);
+    reader.readAsArrayBuffer(file);
   }
 
   const drop = document.getElementById('drop');
@@ -221,3 +247,4 @@
 </script>
 </body>
 </html>
+
