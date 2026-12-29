@@ -60,11 +60,17 @@
   #drop:hover, #drop.over, #drop:focus-within { border-color: var(--accent); color: var(--ink); }
   #drop input { position: absolute; opacity: 0; pointer-events: none; }
 
+  #save {
+    display: none; width: 100%; margin-top: 16px; padding: 12px;
+    font: inherit; font-weight: bold; color: var(--panel); background: var(--accent);
+    border: 0; border-radius: 8px; cursor: pointer;
+  }
+  #save:hover { filter: brightness(1.1); }
   #stats { margin-top: 24px; display: none; }
   #stats h2 { font-size: 1.05rem; margin: 0 0 10px; word-break: break-word; }
   dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; }
   dt { color: var(--muted); }
-  dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: bold; }
+  dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: bold; text-align: right; }
   #error { margin-top: 16px; color: #b3261e; display: none; }
 
   #map { height: 100%; min-height: 300px; }
@@ -96,8 +102,13 @@
         <dt>Dénivelé négatif</dt><dd id="down"></dd>
         <dt>Altitude max</dt><dd id="max"></dd>
         <dt>Points</dt><dd id="pts"></dd>
+        <dt>Début</dt><dd id="tStart"></dd>
+        <dt>Fin</dt><dd id="tEnd"></dd>
+        <dt>Durée</dt><dd id="tDur"></dd>
       </dl>
     </section>
+
+    <button id="save" type="button">Enregistrer la carte en image</button>
   </aside>
 
   <div id="map"></div>
@@ -107,10 +118,12 @@
   const map = L.map('map').setView([46.6, 2.5], 6); // centré sur la France
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
+    crossOrigin: true,
     attribution: '&copy; contributeurs <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
   }).addTo(map);
 
   let layer = null; // couche de la trace affichée
+  let current = null; // dernière trace chargée (pour l'export image)
 
   // 2. Lire le GPX (c'est du XML) et en extraire les points
   function parseGPX(text) {
@@ -130,7 +143,8 @@
     const toPoint = el => ({
       lat: parseFloat(el.getAttribute('lat')),
       lon: parseFloat(el.getAttribute('lon')),
-      ele: parseFloat(first(el, 'ele')?.textContent)
+      ele: parseFloat(first(el, 'ele')?.textContent),
+      time: Date.parse(first(el, 'time')?.textContent)
     });
     const valid = p => isFinite(p.lat) && isFinite(p.lon);
 
@@ -167,17 +181,27 @@
 
   function computeStats(segments) {
     let dist = 0, up = 0, down = 0, max = -Infinity, pts = 0;
+    let tMin = Infinity, tMax = -Infinity;
     for (const seg of segments) {
       pts += seg.length;
       for (let i = 0; i < seg.length; i++) {
         if (!isNaN(seg[i].ele)) max = Math.max(max, seg[i].ele);
+        if (isFinite(seg[i].time)) { tMin = Math.min(tMin, seg[i].time); tMax = Math.max(tMax, seg[i].time); }
         if (i === 0) continue;
         dist += haversine(seg[i - 1], seg[i]);
         const d = seg[i].ele - seg[i - 1].ele;
         if (!isNaN(d)) { d > 0 ? up += d : down -= d; }
       }
     }
-    return { dist, up, down, max, pts };
+    return { dist, up, down, max, pts, tMin, tMax };
+  }
+
+  // Formats de date et de durée (heure locale de l'appareil)
+  const hasTime = s => isFinite(s.tMin) && isFinite(s.tMax);
+  const fmtDate = t => new Date(t).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'medium' });
+  function fmtDuration(ms) {
+    const t = Math.round(ms / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
+    return h + ' h ' + String(m).padStart(2, '0') + ' min ' + String(sec).padStart(2, '0') + ' s';
   }
 
   // 4. Afficher la trace sur la carte
@@ -205,7 +229,7 @@
 
     gpx.waypoints.forEach(w => L.marker([w.lat, w.lon]).bindPopup(w.name).addTo(layer));
 
-    map.fitBounds(layer.getBounds(), { padding: [30, 30] });
+    map.fitBounds(layer.getBounds(), { padding: [30, 30], maxZoom: 16 });
 
     const s = computeStats(gpx.segments);
     document.getElementById('name').textContent = gpx.name;
@@ -214,7 +238,12 @@
     document.getElementById('down').textContent = Math.round(s.down) + ' m';
     document.getElementById('max').textContent = isFinite(s.max) ? Math.round(s.max) + ' m' : '—';
     document.getElementById('pts').textContent = s.pts.toLocaleString('fr-FR');
+    document.getElementById('tStart').textContent = hasTime(s) ? fmtDate(s.tMin) : '—';
+    document.getElementById('tEnd').textContent = hasTime(s) ? fmtDate(s.tMax) : '—';
+    document.getElementById('tDur').textContent = hasTime(s) ? fmtDuration(s.tMax - s.tMin) : '—';
     document.getElementById('stats').style.display = 'block';
+    document.getElementById('save').style.display = 'block';
+    current = { gpx, stats: s };
   }
 
   // 5. Gérer le choix du fichier (clic ou glisser-déposer)
@@ -238,6 +267,105 @@
     reader.readAsArrayBuffer(file);
   }
 
+  // 6. Enregistrer la carte affichée en image PNG
+  function saveMapImage() {
+    if (!current) return;
+    try {
+      const size = map.getSize(), scale = 2; // x2 pour une image nette
+      const canvas = document.createElement('canvas');
+      canvas.width = size.x * scale; canvas.height = size.y * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(scale, scale);
+      ctx.fillStyle = '#e8e8e8';
+      ctx.fillRect(0, 0, size.x, size.y);
+
+      // Tuiles de la carte
+      const mapRect = map.getContainer().getBoundingClientRect();
+      map.getContainer().querySelectorAll('.leaflet-tile-pane img.leaflet-tile').forEach(img => {
+        if (!img.complete || !img.naturalWidth) return;
+        const r = img.getBoundingClientRect();
+        ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+      });
+
+      // Trace (contour blanc + couleur)
+      const trackColor = getComputedStyle(document.documentElement).getPropertyValue('--track').trim();
+      const pt = p => map.latLngToContainerPoint([p.lat, p.lon]);
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      [['#ffffff', 8], [trackColor, 4]].forEach(([color, width]) => {
+        ctx.strokeStyle = color; ctx.lineWidth = width;
+        current.gpx.segments.forEach(seg => {
+          ctx.beginPath();
+          seg.forEach((p, i) => { const q = pt(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); });
+          ctx.stroke();
+        });
+      });
+
+      // Points : départ, arrivée, waypoints
+      const dot = (p, fill) => {
+        const q = pt(p);
+        ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, 2 * Math.PI);
+        ctx.fillStyle = fill; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+        return q;
+      };
+      const segs = current.gpx.segments;
+      if (segs.length) {
+        dot(segs[0][0], '#2e9e5b');
+        dot(segs[segs.length - 1][segs[segs.length - 1].length - 1], '#c0392b');
+      }
+      ctx.font = '12px Georgia, serif'; ctx.textBaseline = 'middle';
+      current.gpx.waypoints.forEach(w => {
+        const q = dot(w, '#2d6cdf');
+        ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.strokeText(w.name, q.x + 11, q.y);
+        ctx.fillStyle = '#1d2a24'; ctx.fillText(w.name, q.x + 11, q.y);
+      });
+
+      // Encadré d'informations
+      const st = current.stats;
+      const lines = [current.gpx.name];
+      if (segs.length) lines.push((st.dist / 1000).toFixed(2) + ' km  ·  D+ ' + Math.round(st.up) + ' m  ·  D- ' + Math.round(st.down) + ' m');
+      if (hasTime(st)) {
+        lines.push('Début : ' + fmtDate(st.tMin));
+        lines.push('Fin : ' + fmtDate(st.tMax));
+        lines.push('Durée : ' + fmtDuration(st.tMax - st.tMin));
+      }
+      const pad = 10, lh = 20;
+      ctx.font = 'bold 15px Georgia, serif';
+      let w = ctx.measureText(lines[0]).width;
+      ctx.font = '13px Georgia, serif';
+      lines.slice(1).forEach(l => { w = Math.max(w, ctx.measureText(l).width); });
+      w = Math.min(w + pad * 2, size.x - 20);
+      const h = pad * 2 + lh * lines.length - 4;
+      ctx.fillStyle = 'rgba(255,255,255,.92)';
+      ctx.fillRect(10, 10, w, h);
+      ctx.fillStyle = '#1d2a24'; ctx.textBaseline = 'top';
+      lines.forEach((l, i) => {
+        ctx.font = i ? '13px Georgia, serif' : 'bold 15px Georgia, serif';
+        ctx.fillText(l, 10 + pad, 10 + pad + i * lh, w - pad * 2);
+      });
+
+      // Mention obligatoire OpenStreetMap
+      const credit = '© contributeurs OpenStreetMap';
+      ctx.font = '11px Georgia, serif'; ctx.textBaseline = 'alphabetic';
+      const cw = ctx.measureText(credit).width + 10;
+      ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fillRect(size.x - cw, size.y - 18, cw, 18);
+      ctx.fillStyle = '#333'; ctx.fillText(credit, size.x - cw + 5, size.y - 5);
+
+      canvas.toBlob(blob => {
+        if (!blob) { err.textContent = "Impossible de créer l'image."; err.style.display = 'block'; return; }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = (current.gpx.name.replace(/[^\p{L}\p{N}-]+/gu, '_').replace(/^_+|_+$/g, '') || 'carte') + '.png';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      }, 'image/png');
+    } catch (e) {
+      err.textContent = "Export impossible : " + e.message;
+      err.style.display = 'block';
+    }
+  }
+  document.getElementById('save').addEventListener('click', saveMapImage);
+
   const drop = document.getElementById('drop');
   const input = document.getElementById('file');
   input.addEventListener('change', () => input.files[0] && handleFile(input.files[0]));
@@ -247,4 +375,3 @@
 </script>
 </body>
 </html>
-
