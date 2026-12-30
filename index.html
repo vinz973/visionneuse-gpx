@@ -73,6 +73,16 @@
   dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: bold; text-align: right; }
   #error { margin-top: 16px; color: #b3261e; display: none; }
 
+  #list { list-style: none; margin: 16px 0 0; padding: 0; }
+  #list li { padding: 8px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: .92rem; }
+  #list label { display: flex; gap: 8px; align-items: center; cursor: pointer; min-width: 0; }
+  #list .sw { width: 14px; height: 14px; border-radius: 3px; flex: none; }
+  #list .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #list small { grid-column: 1 / -1; color: var(--muted); }
+  #list button { background: none; border: 0; color: var(--muted); font-size: 1.1rem; cursor: pointer; }
+  #list button:hover { color: var(--ink); }
+  #clear { display: none; margin-top: 10px; background: none; border: 0; color: var(--muted); text-decoration: underline; font: inherit; cursor: pointer; }
+  #error { white-space: pre-line; }
   #map { height: 100%; min-height: 300px; }
 
   @media (max-width: 720px) {
@@ -85,11 +95,11 @@
 <body>
   <aside>
     <h1>Visionneuse GPX</h1>
-    <p class="sub">Chargez une trace pour la voir sur la carte.</p>
+    <p class="sub">Chargez une ou plusieurs traces : une couleur par jour.</p>
 
     <label id="drop">
-      Déposez un fichier .gpx ici<br>ou cliquez pour le choisir
-      <input type="file" id="file" accept=".gpx,application/gpx+xml,text/xml">
+      Déposez un ou plusieurs fichiers .gpx ici<br>ou cliquez pour les choisir
+      <input type="file" id="file" accept=".gpx,application/gpx+xml,text/xml" multiple>
     </label>
 
     <div id="error" role="alert"></div>
@@ -106,9 +116,11 @@
         <dt>Fin</dt><dd id="tEnd"></dd>
         <dt>Durée</dt><dd id="tDur"></dd>
       </dl>
+      <ul id="list"></ul>
     </section>
 
     <button id="save" type="button">Enregistrer la carte en image</button>
+    <button id="clear" type="button">Tout effacer</button>
   </aside>
 
   <div id="map"></div>
@@ -122,8 +134,9 @@
     attribution: '&copy; contributeurs <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
   }).addTo(map);
 
-  let layer = null; // couche de la trace affichée
-  let current = null; // dernière trace chargée (pour l'export image)
+  let traces = [];                          // toutes les traces chargées
+  const group = L.featureGroup().addTo(map); // couche affichée sur la carte
+  const $ = id => document.getElementById(id);
 
   // 2. Lire le GPX (c'est du XML) et en extraire les points
   function parseGPX(text) {
@@ -204,46 +217,93 @@
     return h + ' h ' + String(m).padStart(2, '0') + ' min ' + String(sec).padStart(2, '0') + ' s';
   }
 
-  // 4. Afficher la trace sur la carte
-  function show(gpx) {
-    if (layer) map.removeLayer(layer);
-    layer = L.featureGroup().addTo(map);
+  // 4. Traces multiples : une couleur par jour
+  const PALETTE = ['#e4572e','#1f77b4','#2ca02c','#9467bd','#ff9f1c','#17becf','#d62728','#8c564b','#e377c2','#bcbd22'];
+  const dayOf = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+  const txt = str => { const d = document.createElement('div'); d.textContent = str; return d; }; // évite d'interpréter du HTML
 
-    gpx.segments.forEach(seg => {
-      L.polyline(seg.map(p => [p.lat, p.lon]), {
-        color: getComputedStyle(document.documentElement).getPropertyValue('--track').trim(),
-        weight: 4, opacity: .9
-      }).addTo(layer);
+  function addTrace(gpx, file) {
+    if (gpx.name === 'Trace sans nom') gpx.name = file.replace(/\.gpx$/i, '');
+    const stats = computeStats(gpx.segments);
+    traces.push({ gpx, stats, visible: true, day: hasTime(stats) ? dayOf(stats.tMin) : 'sans-date' });
+  }
+
+  function totals(list) {
+    const r = { dist: 0, up: 0, down: 0, max: -Infinity, pts: 0, dur: 0, tMin: Infinity, tMax: -Infinity, timed: false };
+    list.forEach(t => {
+      const s = t.stats;
+      r.dist += s.dist; r.up += s.up; r.down += s.down; r.max = Math.max(r.max, s.max); r.pts += s.pts;
+      if (hasTime(s)) { r.timed = true; r.dur += s.tMax - s.tMin; r.tMin = Math.min(r.tMin, s.tMin); r.tMax = Math.max(r.tMax, s.tMax); }
     });
+    return r;
+  }
 
-    // Marqueurs départ / arrivée (seulement s'il y a une trace)
-    if (gpx.segments.length) {
-      const first = gpx.segments[0][0];
-      const lastSeg = gpx.segments[gpx.segments.length - 1];
-      const last = lastSeg[lastSeg.length - 1];
-      L.circleMarker([first.lat, first.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#2e9e5b', fillOpacity: 1 })
-        .bindTooltip('Départ').addTo(layer);
-      L.circleMarker([last.lat, last.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#c0392b', fillOpacity: 1 })
-        .bindTooltip('Arrivée').addTo(layer);
-    }
+  function boundsOf(t) {
+    const pts = t.gpx.segments.flat().concat(t.gpx.waypoints).map(p => [p.lat, p.lon]);
+    return L.latLngBounds(pts);
+  }
 
-    gpx.waypoints.forEach(w => L.marker([w.lat, w.lon]).bindPopup(w.name).addTo(layer));
+  function render(fit) {
+    // Tri chronologique, puis une couleur par jour (jours consécutifs = couleurs différentes)
+    const key = t => isFinite(t.stats.tMin) ? t.stats.tMin : 8.64e15;
+    traces.sort((a, b) => key(a) - key(b));
+    const days = [...new Set(traces.map(t => t.day))].filter(d => d !== 'sans-date');
+    traces.forEach(t => { t.color = t.day === 'sans-date' ? '#7f7f7f' : PALETTE[days.indexOf(t.day) % PALETTE.length]; });
 
-    map.fitBounds(layer.getBounds(), { padding: [30, 30], maxZoom: 16 });
+    // Carte
+    group.clearLayers();
+    const shown = traces.filter(t => t.visible);
+    shown.forEach(t => {
+      const segs = t.gpx.segments;
+      segs.forEach(seg => L.polyline(seg.map(p => [p.lat, p.lon]), { color: t.color, weight: 4, opacity: .9 }).addTo(group));
+      if (segs.length) {
+        const f = segs[0][0], l = segs[segs.length - 1][segs[segs.length - 1].length - 1];
+        [[f, '#2e9e5b', 'Départ'], [l, '#c0392b', 'Arrivée']].forEach(([p, c, tip]) =>
+          L.circleMarker([p.lat, p.lon], { radius: 6, color: '#fff', weight: 2, fillColor: c, fillOpacity: 1 })
+            .bindTooltip(txt(tip + ' — ' + t.gpx.name)).addTo(group));
+      }
+      t.gpx.waypoints.forEach(w => L.marker([w.lat, w.lon]).bindPopup(txt(w.name)).addTo(group));
+    });
+    if (fit && group.getLayers().length) map.fitBounds(group.getBounds(), { padding: [30, 30], maxZoom: 16 });
 
-    const s = computeStats(gpx.segments);
-    document.getElementById('name').textContent = gpx.name;
-    document.getElementById('dist').textContent = (s.dist / 1000).toFixed(2) + ' km';
-    document.getElementById('up').textContent = Math.round(s.up) + ' m';
-    document.getElementById('down').textContent = Math.round(s.down) + ' m';
-    document.getElementById('max').textContent = isFinite(s.max) ? Math.round(s.max) + ' m' : '—';
-    document.getElementById('pts').textContent = s.pts.toLocaleString('fr-FR');
-    document.getElementById('tStart').textContent = hasTime(s) ? fmtDate(s.tMin) : '—';
-    document.getElementById('tEnd').textContent = hasTime(s) ? fmtDate(s.tMax) : '—';
-    document.getElementById('tDur').textContent = hasTime(s) ? fmtDuration(s.tMax - s.tMin) : '—';
-    document.getElementById('stats').style.display = 'block';
-    document.getElementById('save').style.display = 'block';
-    current = { gpx, stats: s };
+    // Panneau : totaux des traces affichées
+    const has = traces.length > 0, tot = totals(shown);
+    $('stats').style.display = has ? 'block' : 'none';
+    $('clear').style.display = has ? 'block' : 'none';
+    $('save').style.display = shown.length ? 'block' : 'none';
+    $('name').textContent = traces.length + (traces.length > 1 ? ' traces' : ' trace');
+    $('dist').textContent = (tot.dist / 1000).toFixed(2) + ' km';
+    $('up').textContent = Math.round(tot.up) + ' m';
+    $('down').textContent = Math.round(tot.down) + ' m';
+    $('max').textContent = isFinite(tot.max) ? Math.round(tot.max) + ' m' : '—';
+    $('pts').textContent = tot.pts.toLocaleString('fr-FR');
+    $('tStart').textContent = tot.timed ? fmtDate(tot.tMin) : '—';
+    $('tEnd').textContent = tot.timed ? fmtDate(tot.tMax) : '—';
+    $('tDur').textContent = tot.timed ? fmtDuration(tot.dur) : '—';
+
+    // Panneau : liste des traces
+    const ul = $('list'); ul.replaceChildren();
+    const btn = (label, title, fn) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.title = title; b.onclick = fn; return b; };
+    traces.forEach(t => {
+      const li = document.createElement('li');
+      const lab = document.createElement('label');
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = t.visible;
+      cb.onchange = () => { t.visible = cb.checked; render(false); };
+      const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = t.color;
+      const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = t.gpx.name; nm.title = t.gpx.name;
+      lab.append(cb, sw, nm);
+      const acts = document.createElement('div');
+      acts.append(
+        btn('◎', 'Zoomer sur cette trace', () => { if (!t.visible) { t.visible = true; render(false); } map.fitBounds(boundsOf(t), { padding: [30, 30], maxZoom: 16 }); }),
+        btn('×', 'Retirer cette trace', () => { traces = traces.filter(x => x !== t); render(false); })
+      );
+      const small = document.createElement('small');
+      const hm = v => new Date(v).toLocaleTimeString('fr-FR', { timeStyle: 'short' });
+      small.textContent = (t.day === 'sans-date' ? 'Sans date' : t.day) + ' · ' + (t.stats.dist / 1000).toFixed(2) + ' km' +
+        (hasTime(t.stats) ? ' · ' + hm(t.stats.tMin) + ' → ' + hm(t.stats.tMax) : '');
+      li.append(lab, acts, small);
+      ul.append(li);
+    });
   }
 
   // 5. Gérer le choix du fichier (clic ou glisser-déposer)
@@ -257,29 +317,29 @@
     catch { return new TextDecoder('utf-8').decode(buf); }
   }
 
-  function handleFile(file) {
+  async function handleFiles(files) {
     err.style.display = 'none';
-    const reader = new FileReader();
-    reader.onload = () => {
-      try { show(parseGPX(decodeBytes(reader.result))); }
-      catch (e) { err.textContent = e.message; err.style.display = 'block'; }
-    };
-    reader.readAsArrayBuffer(file);
+    const errors = [];
+    for (const f of files) {
+      try { addTrace(parseGPX(decodeBytes(await f.arrayBuffer())), f.name); }
+      catch (e) { errors.push(f.name + ' : ' + e.message); }
+    }
+    render(true);
+    if (errors.length) { err.textContent = errors.join('\n'); err.style.display = 'block'; }
   }
 
-  // 6. Enregistrer la carte affichée en image PNG
+  // 6. Enregistrer la carte affichée en image PNG (nom : "AAAA-MM-JJ - Trace.png")
   function saveMapImage() {
-    if (!current) return;
+    const shown = traces.filter(t => t.visible);
+    if (!shown.length) return;
     try {
-      const size = map.getSize(), scale = 2; // x2 pour une image nette
+      const size = map.getSize(), scale = 2;
       const canvas = document.createElement('canvas');
       canvas.width = size.x * scale; canvas.height = size.y * scale;
       const ctx = canvas.getContext('2d');
       ctx.scale(scale, scale);
-      ctx.fillStyle = '#e8e8e8';
-      ctx.fillRect(0, 0, size.x, size.y);
+      ctx.fillStyle = '#e8e8e8'; ctx.fillRect(0, 0, size.x, size.y);
 
-      // Tuiles de la carte
       const mapRect = map.getContainer().getBoundingClientRect();
       map.getContainer().querySelectorAll('.leaflet-tile-pane img.leaflet-tile').forEach(img => {
         if (!img.complete || !img.naturalWidth) return;
@@ -287,64 +347,60 @@
         ctx.drawImage(img, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
       });
 
-      // Trace (contour blanc + couleur)
-      const trackColor = getComputedStyle(document.documentElement).getPropertyValue('--track').trim();
       const pt = p => map.latLngToContainerPoint([p.lat, p.lon]);
       ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-      [['#ffffff', 8], [trackColor, 4]].forEach(([color, width]) => {
-        ctx.strokeStyle = color; ctx.lineWidth = width;
-        current.gpx.segments.forEach(seg => {
+      [8, 4].forEach(width => shown.forEach(t => {
+        ctx.strokeStyle = width === 8 ? '#ffffff' : t.color; ctx.lineWidth = width;
+        t.gpx.segments.forEach(seg => {
           ctx.beginPath();
           seg.forEach((p, i) => { const q = pt(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); });
           ctx.stroke();
         });
-      });
+      }));
 
-      // Points : départ, arrivée, waypoints
       const dot = (p, fill) => {
         const q = pt(p);
-        ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, 2 * Math.PI);
-        ctx.fillStyle = fill; ctx.fill();
-        ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+        ctx.beginPath(); ctx.arc(q.x, q.y, 6, 0, 2 * Math.PI);
+        ctx.fillStyle = fill; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
         return q;
       };
-      const segs = current.gpx.segments;
-      if (segs.length) {
-        dot(segs[0][0], '#2e9e5b');
-        dot(segs[segs.length - 1][segs[segs.length - 1].length - 1], '#c0392b');
-      }
       ctx.font = '12px Georgia, serif'; ctx.textBaseline = 'middle';
-      current.gpx.waypoints.forEach(w => {
-        const q = dot(w, '#2d6cdf');
-        ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.strokeText(w.name, q.x + 11, q.y);
-        ctx.fillStyle = '#1d2a24'; ctx.fillText(w.name, q.x + 11, q.y);
+      shown.forEach(t => {
+        const sg = t.gpx.segments;
+        if (sg.length) { dot(sg[0][0], '#2e9e5b'); dot(sg[sg.length - 1][sg[sg.length - 1].length - 1], '#c0392b'); }
+        t.gpx.waypoints.forEach(w => {
+          const q = dot(w, '#2d6cdf');
+          ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.strokeText(w.name, q.x + 11, q.y);
+          ctx.fillStyle = '#1d2a24'; ctx.fillText(w.name, q.x + 11, q.y);
+        });
       });
 
-      // Encadré d'informations
-      const st = current.stats;
-      const lines = [current.gpx.name];
-      if (segs.length) lines.push((st.dist / 1000).toFixed(2) + ' km  ·  D+ ' + Math.round(st.up) + ' m  ·  D- ' + Math.round(st.down) + ' m');
-      if (hasTime(st)) {
-        lines.push('Début : ' + fmtDate(st.tMin));
-        lines.push('Fin : ' + fmtDate(st.tMax));
-        lines.push('Durée : ' + fmtDuration(st.tMax - st.tMin));
+      // Encadré : totaux + légende des jours
+      const tot = totals(shown);
+      const lines = [{ t: shown.length === 1 ? shown[0].gpx.name : shown.length + ' traces' }];
+      lines.push({ t: (tot.dist / 1000).toFixed(2) + ' km  ·  D+ ' + Math.round(tot.up) + ' m  ·  D- ' + Math.round(tot.down) + ' m' });
+      if (tot.timed) {
+        lines.push({ t: 'Début : ' + fmtDate(tot.tMin) }, { t: 'Fin : ' + fmtDate(tot.tMax) }, { t: 'Durée : ' + fmtDuration(tot.dur) });
       }
-      const pad = 10, lh = 20;
-      ctx.font = 'bold 15px Georgia, serif';
-      let w = ctx.measureText(lines[0]).width;
-      ctx.font = '13px Georgia, serif';
-      lines.slice(1).forEach(l => { w = Math.max(w, ctx.measureText(l).width); });
+      const dayList = [...new Set(shown.map(t => t.day))];
+      if (dayList.length > 1) dayList.forEach(d => {
+        const sub = shown.filter(t => t.day === d);
+        lines.push({ t: (d === 'sans-date' ? 'Sans date' : d) + ' · ' + (totals(sub).dist / 1000).toFixed(1) + ' km', c: sub[0].color });
+      });
+      const pad = 10, lh = 20, sw = 18;
+      let w = 0;
+      lines.forEach((l, i) => { ctx.font = i ? '13px Georgia, serif' : 'bold 15px Georgia, serif'; w = Math.max(w, ctx.measureText(l.t).width + (l.c ? sw : 0)); });
       w = Math.min(w + pad * 2, size.x - 20);
-      const h = pad * 2 + lh * lines.length - 4;
-      ctx.fillStyle = 'rgba(255,255,255,.92)';
-      ctx.fillRect(10, 10, w, h);
-      ctx.fillStyle = '#1d2a24'; ctx.textBaseline = 'top';
+      ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.fillRect(10, 10, w, pad * 2 + lh * lines.length - 4);
+      ctx.textBaseline = 'top';
       lines.forEach((l, i) => {
+        const y = 10 + pad + i * lh;
+        if (l.c) { ctx.fillStyle = l.c; ctx.fillRect(10 + pad, y + 1, 12, 12); }
+        ctx.fillStyle = '#1d2a24';
         ctx.font = i ? '13px Georgia, serif' : 'bold 15px Georgia, serif';
-        ctx.fillText(l, 10 + pad, 10 + pad + i * lh, w - pad * 2);
+        ctx.fillText(l.t, 10 + pad + (l.c ? sw : 0), y, w - pad * 2 - (l.c ? sw : 0));
       });
 
-      // Mention obligatoire OpenStreetMap
       const credit = '© contributeurs OpenStreetMap';
       ctx.font = '11px Georgia, serif'; ctx.textBaseline = 'alphabetic';
       const cw = ctx.measureText(credit).width + 10;
@@ -355,23 +411,24 @@
         if (!blob) { err.textContent = "Impossible de créer l'image."; err.style.display = 'block'; return; }
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = (current.gpx.name.replace(/[^\p{L}\p{N}-]+/gu, '_').replace(/^_+|_+$/g, '') || 'carte') + '.png';
+        a.download = shown[0].day + ' - Trace.png'; // date de début de la première trace
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       }, 'image/png');
     } catch (e) {
-      err.textContent = "Export impossible : " + e.message;
+      err.textContent = 'Export impossible : ' + e.message;
       err.style.display = 'block';
     }
   }
-  document.getElementById('save').addEventListener('click', saveMapImage);
 
-  const drop = document.getElementById('drop');
-  const input = document.getElementById('file');
-  input.addEventListener('change', () => input.files[0] && handleFile(input.files[0]));
+  $('save').addEventListener('click', saveMapImage);
+  $('clear').addEventListener('click', () => { traces = []; err.style.display = 'none'; render(false); });
+
+  const drop = $('drop'), input = $('file');
+  input.addEventListener('change', () => { handleFiles([...input.files]); input.value = ''; });
   ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
-  drop.addEventListener('drop', e => e.dataTransfer.files[0] && handleFile(e.dataTransfer.files[0]));
+  drop.addEventListener('drop', e => handleFiles([...e.dataTransfer.files]));
 </script>
 </body>
 </html>
