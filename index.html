@@ -73,6 +73,13 @@
   dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: bold; text-align: right; }
   #error { margin-top: 16px; color: #b3261e; display: none; }
 
+  .switch { display: flex; align-items: center; gap: 10px; margin-top: 16px; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; pointer-events: none; }
+  .switch .tr { width: 38px; height: 22px; border-radius: 11px; background: var(--line); position: relative; flex: none; transition: background .15s; }
+  .switch .tr::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s; }
+  .switch input:checked + .tr { background: var(--accent); }
+  .switch input:checked + .tr::after { transform: translateX(16px); }
+  .switch input:focus-visible + .tr { outline: 2px solid var(--accent); outline-offset: 2px; }
   #list { list-style: none; margin: 16px 0 0; padding: 0; }
   #list li { padding: 8px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: .92rem; }
   #list label { display: flex; gap: 8px; align-items: center; cursor: pointer; min-width: 0; }
@@ -116,6 +123,11 @@
         <dt>Fin</dt><dd id="tEnd"></dd>
         <dt>Durée</dt><dd id="tDur"></dd>
       </dl>
+      <label class="switch">
+        <input type="checkbox" id="stopsToggle" checked>
+        <span class="tr"></span>
+        <span>Afficher les arrêts <span id="stopCount"></span></span>
+      </label>
       <ul id="list"></ul>
     </section>
 
@@ -137,6 +149,7 @@
   let traces = [];                          // toutes les traces chargées
   const group = L.featureGroup().addTo(map); // couche affichée sur la carte
   const $ = id => document.getElementById(id);
+  let showStops = true; // interrupteur « Afficher les arrêts »
 
   // 2. Lire le GPX (c'est du XML) et en extraire les points
   function parseGPX(text) {
@@ -222,10 +235,37 @@
   const dayOf = t => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
   const txt = str => { const d = document.createElement('div'); d.textContent = str; return d; }; // évite d'interpréter du HTML
 
+  // Détection des arrêts : on reste dans un rayon de STOP_RADIUS mètres pendant au moins STOP_MIN_SEC secondes
+  // (nécessite les heures dans le GPX). Réglez ces deux valeurs si vous voulez plus ou moins d'arrêts.
+  const STOP_MIN_SEC = 180, STOP_RADIUS = 30;
+  function findStops(segments) {
+    const stops = [];
+    segments.forEach((seg, k) => {
+      let i = 0;
+      while (i < seg.length) {
+        let j = i;
+        while (j + 1 < seg.length && haversine(seg[i], seg[j + 1]) <= STOP_RADIUS) j++;
+        if (isFinite(seg[i].time) && isFinite(seg[j].time) && seg[j].time - seg[i].time >= STOP_MIN_SEC * 1000) {
+          const g = seg.slice(i, j + 1);
+          stops.push({ lat: g.reduce((a, p) => a + p.lat, 0) / g.length, lon: g.reduce((a, p) => a + p.lon, 0) / g.length });
+          i = j + 1;
+        } else i++;
+      }
+      // Pause d'enregistrement : la trace s'arrête puis reprend au même endroit dans un nouveau segment
+      if (k > 0) {
+        const a = segments[k - 1][segments[k - 1].length - 1], b = seg[0];
+        if (isFinite(a.time) && isFinite(b.time) && b.time - a.time >= STOP_MIN_SEC * 1000 && haversine(a, b) <= STOP_RADIUS * 2) {
+          stops.push({ lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2 });
+        }
+      }
+    });
+    return stops;
+  }
+
   function addTrace(gpx, file) {
     if (gpx.name === 'Trace sans nom') gpx.name = file.replace(/\.gpx$/i, '');
     const stats = computeStats(gpx.segments);
-    traces.push({ gpx, stats, visible: true, day: hasTime(stats) ? dayOf(stats.tMin) : 'sans-date' });
+    traces.push({ gpx, stats, visible: true, stops: findStops(gpx.segments), day: hasTime(stats) ? dayOf(stats.tMin) : 'sans-date' });
   }
 
   function totals(list) {
@@ -262,12 +302,16 @@
           L.circleMarker([p.lat, p.lon], { radius: 6, color: '#fff', weight: 2, fillColor: c, fillOpacity: 1 })
             .bindTooltip(txt(tip + ' — ' + t.gpx.name)).addTo(group));
       }
+      if (showStops) t.stops.forEach(p => L.circleMarker([p.lat, p.lon],
+        { radius: 5, color: t.color, weight: 3, fillColor: '#fff', fillOpacity: 1, interactive: false }).addTo(group));
       t.gpx.waypoints.forEach(w => L.marker([w.lat, w.lon]).bindPopup(txt(w.name)).addTo(group));
     });
     if (fit && group.getLayers().length) map.fitBounds(group.getBounds(), { padding: [30, 30], maxZoom: 16 });
 
     // Panneau : totaux des traces affichées
     const has = traces.length > 0, tot = totals(shown);
+    const nStops = shown.reduce((n, t) => n + t.stops.length, 0);
+    $('stopCount').textContent = nStops ? '(' + nStops + ')' : '';
     $('stats').style.display = has ? 'block' : 'none';
     $('clear').style.display = has ? 'block' : 'none';
     $('save').style.display = shown.length ? 'block' : 'none';
@@ -366,6 +410,11 @@
       };
       ctx.font = '12px Georgia, serif'; ctx.textBaseline = 'middle';
       shown.forEach(t => {
+        if (showStops) t.stops.forEach(p => {
+          const q = pt(p);
+          ctx.beginPath(); ctx.arc(q.x, q.y, 5, 0, 2 * Math.PI);
+          ctx.fillStyle = '#fff'; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = t.color; ctx.stroke();
+        });
         const sg = t.gpx.segments;
         if (sg.length) { dot(sg[0][0], '#2e9e5b'); dot(sg[sg.length - 1][sg[sg.length - 1].length - 1], '#c0392b'); }
         t.gpx.waypoints.forEach(w => {
@@ -422,6 +471,7 @@
   }
 
   $('save').addEventListener('click', saveMapImage);
+  $('stopsToggle').addEventListener('change', e => { showStops = e.target.checked; render(false); });
   $('clear').addEventListener('click', () => { traces = []; err.style.display = 'none'; render(false); });
 
   const drop = $('drop'), input = $('file');
