@@ -262,10 +262,17 @@
     return stops;
   }
 
+  // Les points du GPX nommés « Arrêt de 12 min », « Pause »… sont des arrêts : ils sont affichés comme les arrêts détectés
+  const isStopName = name => /arret|stop|pause/i.test(name.normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+
   function addTrace(gpx, file) {
     if (gpx.name === 'Trace sans nom') gpx.name = file.replace(/\.gpx$/i, '');
     const stats = computeStats(gpx.segments);
-    traces.push({ gpx, stats, visible: true, stops: findStops(gpx.segments), day: hasTime(stats) ? dayOf(stats.tMin) : 'sans-date' });
+    const wStops = gpx.waypoints.filter(w => isStopName(w.name));
+    gpx.waypoints = gpx.waypoints.filter(w => !isStopName(w.name)); // plus d'icône ni de texte pour ces points
+    const detected = findStops(gpx.segments).filter(d => !wStops.some(w => haversine(w, d) <= 60)); // évite les doublons
+    const stops = wStops.map(w => ({ lat: w.lat, lon: w.lon })).concat(detected);
+    traces.push({ gpx, stats, visible: true, stops, day: hasTime(stats) ? dayOf(stats.tMin) : 'sans-date' });
   }
 
   function totals(list) {
@@ -279,7 +286,7 @@
   }
 
   function boundsOf(t) {
-    const pts = t.gpx.segments.flat().concat(t.gpx.waypoints).map(p => [p.lat, p.lon]);
+    const pts = t.gpx.segments.flat().concat(t.gpx.waypoints, t.stops).map(p => [p.lat, p.lon]);
     return L.latLngBounds(pts);
   }
 
